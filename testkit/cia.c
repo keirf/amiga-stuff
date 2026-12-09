@@ -471,30 +471,52 @@ static void cia_port_test(void)
 /* SDMAC register addresses */
 #define SDMAC_ISTR      ((volatile uint8_t *)0xDD001F)
 #define SDMAC_REVISION  ((volatile uint32_t *)0xDD0020)
-#define SDMAC_WTC       ((volatile uint32_t *)0xDD0024)
-#define SDMAC_WTC_ALT   ((volatile uint32_t *)0xDD0028)
+/* Addresses as in Chris Hooper's sdmac tool: WTC at +0x04, shadow at +0x104.
+ * (Previously +0x24/+0x28, which misdetected SDMAC-02 as -04.) */
+#define SDMAC_WTC       ((volatile uint32_t *)0xDD0004)
+#define SDMAC_WTC_ALT   ((volatile uint32_t *)0xDD0104)
 #define RAMSEY_VER      ((volatile uint8_t *)0xDE0043)
 
 /* ISTR bits */
 #define SDMAC_ISTR_FIFOE  0x01
 #define SDMAC_ISTR_FIFOF  0x02
 
-/* Returns 2 for SDMAC-02, 4 for SDMAC-04/ReSDMAC, 0 if not present/detection fails */
-static uint8_t get_sdmac_version(void)
+/* testkit.c: call fn(arg) in supervisor state. */
+int priv_call(int (*fn)(void *), void *arg);
+
+static int ramsey_rev(uint8_t v)
 {
-    uint32_t ovalue, rvalue, wvalue;
-    uint8_t sdmac_version = 2;
-    uint8_t istr;
-    int pass;
+    switch (v) {
+    case 0x7f: return 1;
+    case 0x0d: return 4;
+    case 0x0f: return 7;
+    }
+    return 0;
+}
 
-    /* Quick check: ISTR bits - FIFO cannot be both empty and full */
-    istr = *SDMAC_ISTR;
-    if (istr == 0xff)
-        return 0;
-    if ((istr & SDMAC_ISTR_FIFOE) && (istr & SDMAC_ISTR_FIFOF))
+/* A3000 motherboard probe results. Ramsey-07 only answers in supervisor
+ * state, so all probing is done via priv_call() with IRQs masked. */
+static struct {
+    uint8_t istr, ramsey, sdmac; /* sdmac: 0=none, 2=SDMAC-02, 4=SDMAC-04 */
+    uint32_t rev;
+} a3k;
+
+static uint8_t probe_sdmac(void)
+{
+    uint32_t ovalue, rvalue, wvalue = 0;
+    int pass, low24_ok = 1, bit2_set = 0;
+
+    a3k.istr = *SDMAC_ISTR;
+    /* No SDMAC, or FIFO both empty and full (impossible). */
+    if ((a3k.istr == 0xff)
+        || ((a3k.istr & SDMAC_ISTR_FIFOE) && (a3k.istr & SDMAC_ISTR_FIFOF)))
         return 0;
 
-    /* Probe WTC registers to distinguish SDMAC-02 from SDMAC-04 */
+    /* ReSDMAC: revision register reads 'v' major '.' minor. Its WTC reads
+     * back constant, so check this before probing WTC. */
+    if (((a3k.rev >> 24) == 'v') && (((a3k.rev >> 8) & 0xff) == '.'))
+        return 4;
+
     for (pass = 0; pass < 6; pass++) {
         switch (pass) {
             case 0: wvalue = 0x00000000; break;
@@ -511,32 +533,38 @@ static uint8_t get_sdmac_version(void)
         rvalue = *SDMAC_WTC;
         *SDMAC_WTC_ALT = ovalue;
 
-        if (rvalue == wvalue) {
-            if ((wvalue != 0x00000000) && (wvalue != 0xffffffff))
-                return 0; /* Detection failed */
-        } else if (((rvalue ^ wvalue) & 0x00ffffff) == 0) {
-            /* SDMAC-02: only upper byte differs */
-        } else if ((rvalue & (1 << 2)) == 0) {
-            /* SDMAC-04: bit 2 is always 0 */
-            if (wvalue & (1 << 2))
-                sdmac_version = 4;
-        } else {
-            return 0; /* Detection failed */
-        }
+        /* Some WTC bits are read-only on every SDMAC. */
+        if ((rvalue == wvalue) && (wvalue != 0) && (wvalue != 0xffffffff))
+            return 0;
+        if ((rvalue ^ wvalue) & 0x00ffffff)
+            low24_ok = 0;
+        if (rvalue & (1u << 2))
+            bit2_set = 1;
     }
-    return sdmac_version;
+
+    /* SDMAC-02: WTC bits 0-23 are read/write. */
+    if (low24_ok)
+        return 2;
+    /* SDMAC-04: WTC is not r/w and bit 2 always reads 0. The value read
+     * may be constant, so require a Ramsey to be sure this is an A3000. */
+    return (!bit2_set && ramsey_rev(a3k.ramsey)) ? 4 : 0;
 }
 
-/* Get ReSDMAC revision register (format: 'v' major '.' minor) */
-static uint32_t get_sdmac_revision_reg(void)
+static int _probe_a3000(void *unused)
 {
-    return *SDMAC_REVISION;
+    uint16_t sr;
+    asm volatile ("move.w %%sr,%0 ; ori.w #0x0700,%%sr" : "=d" (sr));
+    a3k.ramsey = *RAMSEY_VER;
+    a3k.rev = *SDMAC_REVISION;
+    a3k.sdmac = probe_sdmac();
+    asm volatile ("move.w %0,%%sr" : : "d" (sr));
+    return 0;
 }
 
-/* Get Ramsey version: 0x7f=Rev1, 0x0d=Rev4, 0x0f=Rev7, 0xff=not present */
-static uint8_t get_ramsey_version(void)
+static void probe_a3000(void)
 {
-    return *RAMSEY_VER;
+    memset(&a3k, 0, sizeof(a3k));
+    priv_call(_probe_a3000, NULL);
 }
 
 void ciacheck(void)
@@ -570,7 +598,9 @@ void ciacheck(void)
         sprintf(s, "-- Chipset IDs --");
         print_line(&r);
         r.y++;
-        if (aliceid >= 0x22)
+        /* Agnus/Alice ID bit 4 is set on NTSC chips: ignore it when
+         * identifying the chip (0x30 is an NTSC ECS Agnus, not AGA). */
+        if ((aliceid & 0x6e) == 0x22)
             sprintf(s, "Lisa: %04x", lisaid);
         else if (lisaid & 2)
             sprintf(s, "Denise (OCS): %04x", lisaid);
@@ -578,18 +608,20 @@ void ciacheck(void)
             sprintf(s, "Super Denise (ECS): %04x", lisaid);
         print_line(&r);
         r.y++;
-        switch (aliceid) {
+        switch (aliceid & ~0x10) {
         case 0x00:
-        case 0x10:
-            sprintf(s, "Agnus (OCS): %04x", aliceid);
+            sprintf(s, "Agnus (OCS, %s): %04x",
+                    (aliceid & 0x10) ? "NTSC" : "PAL", aliceid);
             break;
         case 0x20:
         case 0x21:
-            sprintf(s, "Agnus (ECS): %04x", aliceid);
+            sprintf(s, "Agnus (ECS, %s): %04x",
+                    (aliceid & 0x10) ? "NTSC" : "PAL", aliceid);
             break;
         case 0x22:
         case 0x23:
-            sprintf(s, "Alice: %04x", aliceid);
+            sprintf(s, "Alice (%s): %04x",
+                    (aliceid & 0x10) ? "NTSC" : "PAL", aliceid);
             break;
         default:
             sprintf(s, "Agnus/Alice (unknown): %04x", aliceid);
@@ -606,31 +638,31 @@ void ciacheck(void)
         }
 
         {
-            uint8_t ver = get_sdmac_version();
-            if (ver) {
-                uint32_t rev = get_sdmac_revision_reg();
-                uint8_t ramsey = get_ramsey_version();
-                int ramsey_rev;
+            int rr;
+            probe_a3000();
+            rr = ramsey_rev(a3k.ramsey);
+            if (a3k.sdmac || rr) {
+                uint32_t rev = a3k.rev;
                 r.y++;
-                if (ver == 4 && (rev >> 24) == 'v' && ((rev >> 8) & 0xff) == '.') {
-                    /* ReSDMAC: revision format is 'v' major '.' minor */
-                    sprintf(s, "SDMAC-04 (ReSDMAC %c%c%c%c) $%08lx",
+                if (!a3k.sdmac)
+                    sprintf(s, "SDMAC (not detected)");
+                else if ((rev >> 24) == 'v' && ((rev >> 8) & 0xff) == '.')
+                    sprintf(s, "SDMAC-04 (ReSDMAC %c%c%c%c) 0x%08x",
                             (char)(rev >> 24), (char)(rev >> 16),
                             (char)(rev >> 8), (char)rev, rev);
-                } else {
-                    sprintf(s, "SDMAC-%02d $%08lx", ver, rev);
-                }
+                else
+                    sprintf(s, "SDMAC-%02d", a3k.sdmac);
                 print_line(&r);
-                /* Ramsey detection */
-                switch (ramsey) {
-                    case 0x7f: ramsey_rev = 1; break;
-                    case 0x0d: ramsey_rev = 4; break;
-                    case 0x0f: ramsey_rev = 7; break;
-                    default: ramsey_rev = 0; break;
-                }
-                if (ramsey_rev) {
+                r.y++;
+                if (rr)
+                    sprintf(s, "Ramsey-0%d 0x%02x", rr, a3k.ramsey);
+                else
+                    sprintf(s, "Ramsey (unknown) 0x%02x", a3k.ramsey);
+                print_line(&r);
+                if ((a3k.sdmac == 4) && rr && (rr != 7)) {
+                    /* SDMAC-02 works with any Ramsey; SDMAC-04 wants -07. */
                     r.y++;
-                    sprintf(s, "Ramsey-0%d $%02x", ramsey_rev, ramsey);
+                    sprintf(s, "NOTE: Ramsey-07 recommended for SDMAC-04");
                     print_line(&r);
                 }
             }
