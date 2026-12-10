@@ -21,6 +21,11 @@ jobs:
       run: |
         echo "ver=$(echo ${{ github.ref }} | sed -e's#.*testkit-v##')" >> $GITHUB_OUTPUT
 
+    - name: Python (amitools needs >= 3.11)
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
     - name: Dependency packages
       run: |
         sudo apt update
