@@ -643,13 +643,16 @@ void ciacheck(void)
             while (!do_exit && !(key = keycode_buffer)) {
                 if (_ext_irq_masked != ext_irq_masked) {
                     /* An expansion card is holding INT2/INT6 asserted. */
+                    /* Same length, so a shorter message (or none)
+                     * overwrites a longer one. */
                     static const char *const ext_msg[] = {
-                        "", "INT2 stuck: CIA-A polled at VBL",
-                        "INT6 stuck: CIA-B polled at VBL",
+                        "                                   ",
+                        "INT2 stuck: CIA-A polled at VBL    ",
+                        "INT6 stuck: CIA-B polled at VBL    ",
                         "INT2+INT6 stuck: CIAs polled at VBL" };
                     struct char_row er = { .x = r.x, .y = r.y - 1, .s = s };
                     _ext_irq_masked = ext_irq_masked;
-                    sprintf(s, "%-36s",
+                    sprintf(s, "%s",
                             ext_msg[(!!(_ext_irq_masked & INT_CIAA))
                                     | (!!(_ext_irq_masked & INT_CIAB) << 1)]);
                     wait_bos();
