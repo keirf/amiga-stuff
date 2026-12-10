@@ -503,7 +503,7 @@ static struct {
 
 static uint8_t probe_sdmac(void)
 {
-    uint32_t ovalue, rvalue, wvalue = 0;
+    uint32_t orig, ovalue, rvalue, wvalue = 0;
     int pass, low24_ok = 1, bit2_set = 0;
 
     a3k.istr = *SDMAC_ISTR;
@@ -517,6 +517,7 @@ static uint8_t probe_sdmac(void)
     if (((a3k.rev >> 24) == 'v') && (((a3k.rev >> 8) & 0xff) == '.'))
         return 4;
 
+    orig = *SDMAC_WTC;
     for (pass = 0; pass < 6; pass++) {
         switch (pass) {
             case 0: wvalue = 0x00000000; break;
@@ -546,7 +547,13 @@ static uint8_t probe_sdmac(void)
     if (low24_ok)
         return 2;
     /* SDMAC-04: WTC is not r/w and bit 2 always reads 0. The value read
-     * may be constant, so require a Ramsey to be sure this is an A3000. */
+     * may be constant, so require a Ramsey to be sure this is an A3000.
+     * The A4000(T) also has Ramsey-07, but its 0xDD0000 space (NCR 53C710
+     * on the 4000T) reads ISTR=00 and WTC=0. An idle SDMAC-04 reads ISTR
+     * with FIFO-empty set and a non-zero WTC. */
+    if (!(a3k.istr & SDMAC_ISTR_FIFOE)
+        || (orig == 0) || (orig == 0xffffffff))
+        return 0;
     return (!bit2_set && ramsey_rev(a3k.ramsey)) ? 4 : 0;
 }
 
@@ -643,16 +650,17 @@ void ciacheck(void)
             rr = ramsey_rev(a3k.ramsey);
             if (a3k.sdmac || rr) {
                 uint32_t rev = a3k.rev;
-                r.y++;
-                if (!a3k.sdmac)
-                    sprintf(s, "SDMAC (not detected)");
-                else if ((rev >> 24) == 'v' && ((rev >> 8) & 0xff) == '.')
-                    sprintf(s, "SDMAC-04 (ReSDMAC %c%c%c%c) 0x%08x",
-                            (char)(rev >> 24), (char)(rev >> 16),
-                            (char)(rev >> 8), (char)rev, rev);
-                else
-                    sprintf(s, "SDMAC-%02d", a3k.sdmac);
-                print_line(&r);
+                /* No SDMAC line if none answers (e.g. A4000 with Ramsey). */
+                if (a3k.sdmac) {
+                    r.y++;
+                    if ((rev >> 24) == 'v' && ((rev >> 8) & 0xff) == '.')
+                        sprintf(s, "SDMAC-04 (ReSDMAC %c%c%c%c) 0x%08x",
+                                (char)(rev >> 24), (char)(rev >> 16),
+                                (char)(rev >> 8), (char)rev, rev);
+                    else
+                        sprintf(s, "SDMAC-%02d", a3k.sdmac);
+                    print_line(&r);
+                }
                 r.y++;
                 if (rr)
                     sprintf(s, "Ramsey-0%d 0x%02x", rr, a3k.ramsey);
