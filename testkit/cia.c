@@ -165,6 +165,7 @@ static void cia_timer_test(void)
     char s[80];
     struct char_row r = { .x = 12, .y = 0, .s = s };
     uint16_t i, times[2][4];
+    unsigned int irqs[4];
     uint32_t exp, exp_irq, tot[4] = { 0 };
     unsigned int hsync_per_vbl = (vbl_hz == 50) ? 313 : 263;
     bool_t all_in_tol = TRUE, true_vbl_hz_is_good;
@@ -198,6 +199,10 @@ static void cia_timer_test(void)
     } while (vblank_count < 101);
     ciaa->icr = CIAICR_TIMER_A | CIAICR_TIMER_B;
     ciab->icr = CIAICR_TIMER_A | CIAICR_TIMER_B;
+    /* Snapshot now: a CIA polled at VBL (stuck INT2/INT6) still sees the
+     * timer flags after the mask is cleared, and would keep counting. */
+    for (i = 0; i < 4; i++)
+        irqs[i] = TIMER[i];
 
     x = div32(tot[1]+20, 40); /* x = ticks_per_vbl * 2.5 */
     true_vbl_hz = div32(cpu_hz*25+(x>>1), x); /* 250*ticks_per_sec / x */
@@ -224,8 +229,8 @@ static void cia_timer_test(void)
         static const char *name[] = { "ATA", "ATB", "BTA", "BTB" };
         bool_t in_tol = within_tolerance(exp, tot[i]);
         sprintf(s, "CIA%s %u -> %s; %u IRQs -> %s", name[i], tot[i],
-                in_tol ? "OK" : "FAIL", TIMER[i],
-                within_tolerance(exp_irq, TIMER[i]) ? "OK" : "FAIL");
+                in_tol ? "OK" : "FAIL", irqs[i],
+                within_tolerance(exp_irq, irqs[i]) ? "OK" : "FAIL");
         print_line(&r);
         r.y++;
         if (!in_tol)
@@ -546,6 +551,7 @@ void ciacheck(void)
     uint8_t key = 0;
     uint16_t lisaid, aliceid;
     unsigned int _spurious_autovector_total = 0;
+    uint16_t _ext_irq_masked = 0;
 
     print_menu_nav_line();
 
@@ -638,8 +644,29 @@ void ciacheck(void)
 
         r.y += 2;
 
+        /* The page was just (re)drawn: force the status lines to reprint. */
+        _ext_irq_masked = 0;
+        _spurious_autovector_total = 0;
+
         do {
             while (!do_exit && !(key = keycode_buffer)) {
+                if (_ext_irq_masked != ext_irq_masked) {
+                    /* An expansion card is holding INT2/INT6 asserted. */
+                    /* Same length, so a shorter message (or none)
+                     * overwrites a longer one. */
+                    static const char *const ext_msg[] = {
+                        "                                   ",
+                        "INT2 stuck: CIA-A polled at VBL    ",
+                        "INT6 stuck: CIA-B polled at VBL    ",
+                        "INT2+INT6 stuck: CIAs polled at VBL" };
+                    struct char_row er = { .x = r.x, .y = r.y - 1, .s = s };
+                    _ext_irq_masked = ext_irq_masked;
+                    sprintf(s, "%s",
+                            ext_msg[(!!(_ext_irq_masked & INT_CIAA))
+                                    | (!!(_ext_irq_masked & INT_CIAB) << 1)]);
+                    wait_bos();
+                    print_line(&er);
+                }
                 if (_spurious_autovector_total == spurious_autovector_total)
                     continue;
                 _spurious_autovector_total = spurious_autovector_total;

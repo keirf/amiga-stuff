@@ -1006,9 +1006,65 @@ redo_hz:
     keycode_buffer = 0;
 }
 
-static void c_CIAA_IRQ(struct c_exception_frame *frame)
+/* An expansion card whose driver is no longer running (e.g. a network card
+ * after launching ATK from Workbench) can hold INT2 or INT6 asserted. Paula
+ * then re-latches INTREQ as soon as the CIA handler clears it, and the CPU
+ * never leaves that handler. Detect this (CIA ICR reports no interrupt, many
+ * times per frame), mask the level in INTENA and service the CIA from the
+ * VBLANK handler instead, until the card releases the line. */
+#define EXT_IRQ_STORM 32
+/* Foreign interrupts this frame: INT2, INT6. Not static: used by asm below. */
+uint8_t ext_irq_count[2];
+volatile uint16_t ext_irq_masked; /* INT_CIAA and/or INT_CIAB */
+
+/* The music player (audio page) installs its own level-6 handler, which
+ * bypasses c_CIAB_IRQ. ext_irq_guard_lev6() puts this stub in front of it:
+ * it counts level-6 entries (the player takes only a few per frame) and
+ * masks INT6 on a storm. While masked, ext_irq_poll() calls the player's
+ * handler via TRAP #15, which builds the exception frame its RTE expects. */
+void *ext_irq_lev6_chain;
+void ext_irq_lev6_stub(void);
+asm (
+    "ext_irq_lev6_stub:\n"
+    "    addq.b  #1,(ext_irq_count+1).l      \n"
+    "    cmpi.b  #32,(ext_irq_count+1).l     \n" /* EXT_IRQ_STORM */
+    "    jcs     1f                          \n"
+    "    move.w  #0x2000,(0xdff09a).l        \n" /* INTENA: mask INT6 */
+    "    move.w  #0x2000,(0xdff09a).l        \n"
+    "    ori.w   #0x2000,(ext_irq_masked).l  \n"
+    "1:  move.l  (ext_irq_lev6_chain).l,-(%sp)\n"
+    "    rts                                 \n" /* chain to the player */
+    );
+
+/* Call with interrupts held off, straight after the player installs. */
+void ext_irq_guard_lev6(void)
 {
-    uint8_t key, icr = ciaa->icr;
+    ext_irq_lev6_chain = m68k_vec->level6_autovector.p;
+    m68k_vec->trap[15].p = ext_irq_lev6_chain;
+    m68k_vec->level6_autovector.p = ext_irq_lev6_stub;
+    if (ext_irq_masked & INT_CIAB)
+        IRQ_DISABLE(INT_CIAB); /* still stuck: undo the player's enable */
+}
+
+/* Call after the player has removed itself and restored the vector. */
+void ext_irq_unguard_lev6(void)
+{
+    ext_irq_lev6_chain = NULL;
+}
+
+static void ext_irq_check(uint8_t icr, unsigned int i, uint16_t mask)
+{
+    if (icr & CIAICR_SETCLR) /* ICR bit 7 (IR) on read */
+        return; /* the CIA raised this interrupt */
+    if (++ext_irq_count[i] >= EXT_IRQ_STORM) {
+        IRQ_DISABLE(mask);
+        ext_irq_masked |= mask;
+    }
+}
+
+static void ciaa_service(uint8_t icr)
+{
+    uint8_t key;
 
     if (icr & CIAICR_FLAG)
         ciaa_flag_IRQ();
@@ -1030,6 +1086,14 @@ static void c_CIAA_IRQ(struct c_exception_frame *frame)
 
     if (icr & CIAICR_TIMER_B)
         ciaatb_IRQ();
+}
+
+static void c_CIAA_IRQ(struct c_exception_frame *frame)
+{
+    uint8_t icr = ciaa->icr;
+
+    ciaa_service(icr);
+    ext_irq_check(icr, 0, INT_CIAA);
 
     /* NB. Clear intreq.ciaa *after* reading/clearing ciaa.icr else we get a 
      * spurious extra interrupt, since intreq.ciaa latches the level of CIAA 
@@ -1040,10 +1104,8 @@ static void c_CIAA_IRQ(struct c_exception_frame *frame)
     IRQ_RESET(INT_CIAA);
 }
 
-static void c_CIAB_IRQ(struct c_exception_frame *frame)
+static void ciab_service(uint8_t icr)
 {
-    uint8_t icr = ciab->icr;
-
     if (icr & CIAICR_FLAG)
         disk_index_IRQ();
 
@@ -1057,6 +1119,14 @@ static void c_CIAB_IRQ(struct c_exception_frame *frame)
 
     if (icr & CIAICR_TIMER_B)
         ciabtb_IRQ();
+}
+
+static void c_CIAB_IRQ(struct c_exception_frame *frame)
+{
+    uint8_t icr = ciab->icr;
+
+    ciab_service(icr);
+    ext_irq_check(icr, 1, INT_CIAB);
 
     /* NB. Clear intreq.ciab *after* reading/clearing ciab.icr else we get a 
      * spurious extra interrupt, since intreq.ciab latches the level of CIAB 
@@ -1067,6 +1137,31 @@ static void c_CIAB_IRQ(struct c_exception_frame *frame)
     IRQ_RESET(INT_CIAB);
 }
 
+/* Called from VBLANK: service any CIA whose interrupt level is masked by
+ * ext_irq_check(), and unmask it once the expansion card lets go. */
+static void ext_irq_poll(void)
+{
+    if (ext_irq_masked & INT_CIAA) {
+        ciaa_service(ciaa->icr);
+        IRQ_RESET(INT_CIAA);
+        if (!(cust->intreqr & INT_CIAA)) {
+            ext_irq_masked &= ~INT_CIAA;
+            IRQ_ENABLE(INT_CIAA);
+        }
+    }
+    if (ext_irq_masked & INT_CIAB) {
+        if (ext_irq_lev6_chain)
+            asm volatile ("trap #15" ::: "memory", "cc");
+        else
+            ciab_service(ciab->icr);
+        IRQ_RESET(INT_CIAB);
+        if (!(cust->intreqr & INT_CIAB)) {
+            ext_irq_masked &= ~INT_CIAB;
+            IRQ_ENABLE(INT_CIAB);
+        }
+    }
+}
+
 static uint16_t vblank_joydat[2], mouse_x, mouse_y;
 static void c_VBLANK_IRQ(struct c_exception_frame *frame)
 {
@@ -1075,6 +1170,10 @@ static void c_VBLANK_IRQ(struct c_exception_frame *frame)
     int i;
 
     vblank_count++;
+
+    ext_irq_count[0] = ext_irq_count[1] = 0;
+    if (ext_irq_masked)
+        ext_irq_poll();
 
     stamp32 -= (uint16_t)(stamp16 - cur16);
     stamp16 = cur16;
