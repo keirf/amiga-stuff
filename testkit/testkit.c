@@ -424,6 +424,7 @@ static uint8_t detect_vbl_hz(void)
 
 int priv_call(int (*fn)(void *), void *arg);
 asm (
+    ".global priv_call\n"
     "priv_call:\n"
     "    lea    (0x20).w,%a1   \n" /* a0 = 0x20 (privilege_violation) */
     "    move.l (%a1),%d0      \n" /* d0 = old privilege_violation vector */
