@@ -17,7 +17,13 @@ enum { SOUND_mod, SOUND_low, SOUND_high, SOUND_max };
 
 static void mod_start(uint8_t channels)
 {
+    /* The player takes the level-6 vector and enables INT6. Hold off all
+     * interrupts until the stuck-INT6 guard (see ext_irq_check) is in
+     * front of it. The player doesn't touch the master enable. */
+    IRQ_DISABLE(INT_INTEN);
     mt_install_cia(is_pal);
+    ext_irq_guard_lev6();
+    IRQ_ENABLE(INT_INTEN);
     mt_init(mod, 0);
     mt_disablemask(~channels);
     _mt_Enable = 1;
@@ -27,6 +33,7 @@ static void mod_stop(void)
 {
     mt_end();
     mt_remove_cia();
+    ext_irq_unguard_lev6();
     ciab_init();
 }
 

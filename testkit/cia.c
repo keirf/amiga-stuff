@@ -546,6 +546,7 @@ void ciacheck(void)
     uint8_t key = 0;
     uint16_t lisaid, aliceid;
     unsigned int _spurious_autovector_total = 0;
+    uint16_t _ext_irq_masked = 0;
 
     print_menu_nav_line();
 
@@ -640,6 +641,20 @@ void ciacheck(void)
 
         do {
             while (!do_exit && !(key = keycode_buffer)) {
+                if (_ext_irq_masked != ext_irq_masked) {
+                    /* An expansion card is holding INT2/INT6 asserted. */
+                    static const char *const ext_msg[] = {
+                        "", "INT2 stuck: CIA-A polled at VBL",
+                        "INT6 stuck: CIA-B polled at VBL",
+                        "INT2+INT6 stuck: CIAs polled at VBL" };
+                    struct char_row er = { .x = r.x, .y = r.y - 1, .s = s };
+                    _ext_irq_masked = ext_irq_masked;
+                    sprintf(s, "%-36s",
+                            ext_msg[(!!(_ext_irq_masked & INT_CIAA))
+                                    | (!!(_ext_irq_masked & INT_CIAB) << 1)]);
+                    wait_bos();
+                    print_line(&er);
+                }
                 if (_spurious_autovector_total == spurious_autovector_total)
                     continue;
                 _spurious_autovector_total = spurious_autovector_total;

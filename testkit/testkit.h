@@ -72,6 +72,11 @@ extern struct cpu cpu;
 } while (0)
 
 extern volatile uint32_t spurious_autovector_total;
+/* INT_CIAA/INT_CIAB masked because an expansion card holds INT2/INT6. */
+extern volatile uint16_t ext_irq_masked;
+/* Guard the music player's own level-6 handler against a stuck INT6. */
+void ext_irq_guard_lev6(void);
+void ext_irq_unguard_lev6(void);
 
 
 /*******************
